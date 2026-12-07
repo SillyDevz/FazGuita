@@ -354,7 +354,12 @@ test('Continente search uses tile stock; product pages only confirm would-be ale
   } finally { x.sql.close(); }
 });
 
-test('Continente search confirms at most 3 product pages per run, new products first, oldest restock first', async () => {
+test('Continente search confirms at most 3 product pages per run, new products first, oldest restock first', async t => {
+  // Confirmation order follows the time each product page was last checked. Real cron runs are a minute apart and each
+  // confirmation follows a product-page fetch, so every check is later than the one before. These fake fetches resolve
+  // within the same millisecond, so give the Worker a clock that always moves forward instead of the real one.
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => ++clock);
   const x = setup();
   try {
     const cfg = { ...config, alertOnSoldOutListings: false, sources: [searchCanonical] };
