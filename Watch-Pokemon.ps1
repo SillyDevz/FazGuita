@@ -268,13 +268,14 @@ function Get-ContinenteSearchFooter([string]$Body) {
     return [pscustomobject]@{totalCount=[int]$totalRaw; pageSize=[int]$sizeValue; pageNumber=[int]$numberRaw}
 }
 
-function Get-ContinenteSearchProductUrls([string]$Body, [string]$Origin) {
+function Get-ContinenteSearchTiles([string]$Body, [string]$Origin) {
     $found = [ordered]@{}
     $tiles = @([regex]::Matches($Body, '(?is)<div class="product" data-pid="(\d+)">'))
+    $footer = [regex]::Match($Body, '(?is)<div\b[^>]*\bgrid-footer\b[^>]*>')
     for ($i = 0; $i -lt $tiles.Count; $i++) {
         $sku = $tiles[$i].Groups[1].Value
         $chunkStart = $tiles[$i].Index + $tiles[$i].Length
-        $chunkEnd = if ($i + 1 -lt $tiles.Count) { $tiles[$i + 1].Index } else { $Body.Length }
+        $chunkEnd = if ($i + 1 -lt $tiles.Count) { $tiles[$i + 1].Index } elseif ($footer.Success -and $footer.Index -ge $chunkStart) { $footer.Index } else { $Body.Length }
         $chunk = $Body.Substring($chunkStart, $chunkEnd - $chunkStart)
         $link = [regex]::Match($chunk, '(?is)href\s*=\s*["'']([^"'']*?/produto/[^/"''?#]+-' + [regex]::Escape($sku) + '\.html)(?:[?#][^"'']*)?["'']')
         if (-not $link.Success) { throw 'Invalid Continente search page.' }
@@ -284,9 +285,22 @@ function Get-ContinenteSearchProductUrls([string]$Body, [string]$Origin) {
         if (-not [Uri]::TryCreate($href, [UriKind]::Absolute, [ref]$productUri) -or $productUri.Scheme -ne 'https') { throw 'Invalid Continente search page.' }
         if ($productUri.Host -notin @('continente.pt','www.continente.pt')) { throw 'Invalid Continente search page.' }
         if ($productUri.AbsolutePath -notmatch '^/produto/[^/]+-(\d+)\.html$' -or $Matches[1] -ne $sku) { throw 'Invalid Continente search page.' }
-        if (-not $found.Contains($sku)) { $found[$sku] = "$Origin$($productUri.AbsolutePath)" }
+        # The tile's inner product-tile card (class pid-<sku>) carries ct-product-tile-out-of-stock when sold out,
+        # matching the product page. Class tokens are compared whole: the page also has js-product-tile-* classes.
+        # A tile with no such card, or with cards that disagree, fails closed.
+        $states = @()
+        foreach ($div in [regex]::Matches($chunk, '(?is)<div\b([^>]*)>')) {
+            if ($div.Groups[1].Value -notmatch 'product-tile') { continue }
+            $class = [regex]::Match($div.Groups[1].Value, '(?i)(?:^|\s)class\s*=\s*["'']([^"'']*)["'']')
+            if (-not $class.Success) { continue }
+            $tokens = @($class.Groups[1].Value -split '\s+')
+            if ($tokens -cnotcontains 'product-tile' -or $tokens -cnotcontains "pid-$sku") { continue }
+            $states += ($tokens -cnotcontains 'ct-product-tile-out-of-stock')
+        }
+        if ($states.Count -eq 0 -or @($states | Select-Object -Unique).Count -ne 1) { throw 'Invalid Continente search page.' }
+        if (-not $found.Contains($sku)) { $found[$sku] = [pscustomobject]@{sku=$sku; url="$Origin$($productUri.AbsolutePath)"; available=[bool]$states[0]} }
     }
-    return @($found.GetEnumerator() | ForEach-Object { [pscustomobject]@{sku=$_.Key; url=$_.Value} })
+    return @($found.Values)
 }
 
 function Get-ContinenteSearchPageUrl($Source, [int]$Start) {
@@ -356,6 +370,10 @@ function Save-History([string]$Path, [string]$Json) {
         [IO.File]::Move("$Path.tmp", $Path)
     }
 }
+
+# Continente search limits; the Cloudflare Worker uses the same ones.
+$ContinenteSearchMaxPages = 5
+$ContinenteSearchMaxProducts = 200
 
 # Permit offline tests to import functions without starting a monitor.
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -458,7 +476,9 @@ try {
                 }
             }
             if ($source.kind -eq 'continente-search') {
-                $detailUrls = [ordered]@{}
+                $pagesError = "Continente search exceeded $ContinenteSearchMaxPages listing pages; history not changed."
+                $productsError = "Continente search exceeded $ContinenteSearchMaxProducts products; history not changed."
+                $searchTiles = [ordered]@{}
                 $initialStart = 0
                 $expectedTotal = $null
                 $sourceUri = [Uri]$source.url
@@ -466,24 +486,30 @@ try {
                 if ($startMatch.Success) { $initialStart = [int][Uri]::UnescapeDataString($startMatch.Groups[1].Value.Replace('+',' ')) }
                 $start = $initialStart
                 for ($listingPage = 1; ; $listingPage++) {
-                    if ($listingPage -gt 5) { throw 'Continente search exceeded 5 listing pages; history not changed.' }
+                    if ($listingPage -gt $ContinenteSearchMaxPages) { throw $pagesError }
                     $requestUrl = if ($listingPage -eq 1) { $source.endpoint } else { Get-ContinenteSearchPageUrl $source $start }
                     $result = & $send $requestUrl $false
                     if ($result.unchanged) { throw 'Unexpected Continente search HTTP 304.' }
                     $footer = Get-ContinenteSearchFooter $result.body
                     if ($start -ne ($footer.pageNumber * $footer.pageSize)) { throw 'Invalid Continente search page.' }
-                    if ($null -eq $expectedTotal) { $expectedTotal = $footer.totalCount }
+                    if ($null -eq $expectedTotal) {
+                        $expectedTotal = $footer.totalCount
+                        # Fail before fetching more listing pages when the totals already exceed the limits.
+                        $wanted = $expectedTotal - $initialStart
+                        if ($wanted -gt $ContinenteSearchMaxProducts) { throw $productsError }
+                        if ([Math]::Ceiling($wanted / $footer.pageSize) -gt $ContinenteSearchMaxPages) { throw $pagesError }
+                    }
                     elseif ($footer.totalCount -ne $expectedTotal) { throw 'Invalid Continente search page.' }
-                    $links = @(Get-ContinenteSearchProductUrls $result.body $source.origin)
+                    $pageTiles = @(Get-ContinenteSearchTiles $result.body $source.origin)
                     if ($footer.totalCount -eq 0) {
-                        if ($links.Count -ne 0) { throw 'Invalid Continente search page.' }
+                        if ($pageTiles.Count -ne 0) { throw 'Invalid Continente search page.' }
                         break
                     }
-                    if ($links.Count -eq 0) { throw 'Invalid Continente search page.' }
-                    foreach ($link in $links) {
-                        if ($detailUrls.Contains($link.sku)) { continue }
-                        if ($detailUrls.Count -ge 30) { throw 'Continente search exceeded 30 products; history not changed.' }
-                        $detailUrls[$link.sku] = $link.url
+                    if ($pageTiles.Count -eq 0) { throw 'Invalid Continente search page.' }
+                    foreach ($tile in $pageTiles) {
+                        if ($searchTiles.Contains($tile.sku)) { continue }
+                        if ($searchTiles.Count -ge $ContinenteSearchMaxProducts) { throw $productsError }
+                        $searchTiles[$tile.sku] = $tile
                     }
                     $nextStart = $start + $footer.pageSize
                     if ($nextStart -ge $footer.totalCount) { break }
@@ -491,16 +517,26 @@ try {
                     if (-not $MockResponsePath) { Start-Sleep -Seconds $IntervalSeconds }
                 }
                 if ($null -eq $expectedTotal) { throw 'Invalid Continente search page.' }
-                if ($detailUrls.Count -ne ($expectedTotal - $initialStart)) { throw 'Continente search product count mismatch; history not changed.' }
-                if ($detailUrls.Count -gt 30) { throw 'Continente search exceeded 30 products; history not changed.' }
-                $pdpIndex = 0
-                foreach ($entry in $detailUrls.GetEnumerator()) {
-                    $pdpSource = Get-Source $entry.Value
-                    $result = & $send $entry.Value $false
+                if ($searchTiles.Count -ne ($expectedTotal - $initialStart)) { throw 'Continente search product count mismatch; history not changed.' }
+                # Routine checks trust each tile's stock. A product page is fetched only to confirm a would-be alert:
+                # a new product, or a tile that turned available for a product last seen sold out. The product page
+                # decides what is recorded, so a tile the page contradicts never alerts. A baseline needs no product
+                # pages. Any product-page failure fails the whole check and leaves history unchanged.
+                $confirmations = 0
+                foreach ($tile in $searchTiles.Values) {
+                    $prior = if ($initialized -and $known.ContainsKey($tile.sku)) { $known[$tile.sku] } else { $null }
+                    $isNew = $initialized -and $null -eq $prior
+                    $turnedAvailable = $null -ne $prior -and $tile.available -and $prior.available -is [bool] -and -not $prior.available
+                    if (-not $isNew -and -not $turnedAvailable) {
+                        # Listing-only records are baseline or unchanged and never raise an alert, so need no title.
+                        $products += [pscustomobject]@{id=$tile.sku; title=''; handle=$tile.sku; url=$tile.url; variants=@([pscustomobject]@{available=$tile.available})}
+                        continue
+                    }
+                    if (-not $MockResponsePath -and $confirmations -gt 0) { Start-Sleep -Seconds 1 }
+                    $result = & $send $tile.url $false
                     if ($result.unchanged) { throw 'Unexpected Continente product HTTP 304.' }
-                    $products += @(Convert-SourceBody $result.body $pdpSource)
-                    $pdpIndex++
-                    if (-not $MockResponsePath -and $pdpIndex -lt $detailUrls.Count) { Start-Sleep -Seconds 1 }
+                    $products += @(Convert-SourceBody $result.body (Get-Source $tile.url))
+                    $confirmations++
                 }
                 $nextEtag = $null
             } else {
