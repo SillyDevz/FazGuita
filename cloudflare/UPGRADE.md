@@ -123,6 +123,8 @@ Dashboard users: **Workers & Pages** → existing Worker → create/upload a **v
 
 Continente search update: routine search checks read stock from the listing tiles (one request instead of one product page per result), and product pages are fetched only to confirm a would-be alert, at most 3 per check. The search cap rises from 30 to 200 products. A source blocked by HTTP 401/403 is now retried after at least one hour instead of staying blocked forever. No schema change; existing per-source history and baselines are reused, so products already recorded with their current stock are not re-alerted, and a search source that never completed a check starts with a silent baseline.
 
+Continente lighter-requests update: the Worker reads Continente's search grid (`Search-UpdateGrid`, about 600 KB) instead of the 2.2 MB search page, and a product's `Product-Variation` JSON (about 40 KB) instead of its 1.7 MB product page, both to confirm a would-be alert and for Continente product URL sources. On Workers Free, a check that confirmed a product page took several times the 10 ms CPU limit and was stopped before it saved or sent anything, so Continente alerts never reached Discord. No schema change; existing history and baselines are reused.
+
 This version also replaces unsupported `redirect: 'error'` with `redirect: 'manual'` on store, webhook and interaction PATCH requests. Redirects are still rejected, not followed; Shopify `304 Not Modified` caching remains supported. The old mode can prevent both TEST delivery and completion of the private “thinking…” response in workerd.
 
 ## 9. Interactions Endpoint, then command registration

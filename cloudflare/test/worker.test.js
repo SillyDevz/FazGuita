@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import worker, {
-  runCheck, configuredCheck, changesFor, retrySeconds, sourcesFor, shopifyProducts, continenteProduct, continenteSearchPage,
+  runCheck, configuredCheck, changesFor, retrySeconds, sourcesFor, shopifyProducts, continenteVariation, continenteSearchPage,
+  continenteGridUrl, continenteVariationUrl,
   sendDiscord, testSourceUrl, sendTestNotification, getMonitorStatus
 } from '../src/worker.js';
 const config = { enabled: true, alertOnNewProducts: true, alertOnRestocks: true, alertOnSoldOutListings: true, includeKeywords: [], excludeKeywords: [] };
@@ -138,43 +139,58 @@ test('event filters and retry delay', () => {
 
 const continentURL = 'https://www.continente.pt/produto/pokemon---cartas-tcg-mega-brave----versao-japonesa-8883406.html';
 const continentSource = sourcesFor([continentURL])[0];
-const ldProduct = (availability = 'InStock', sku = '8883406') => ({ '@type': 'Product', sku, name: 'Pokémon Mega Brave', offers: { '@type': 'Offer', availability: `https://schema.org/${availability}` } });
-const htmlFor = data => `<html><script type="application/ld+json">${JSON.stringify(data)}</script></html>`;
+// Live Product-Variation shapes: in stock is available and ready to order with an enabled add-to-cart button;
+// sold out is unavailable with a disabled button.
+const variation = (sku = '8883406', available = true, overrides = {}) => ({
+  action: 'Product-Variation',
+  product: { id: sku, productName: 'Pokémon Mega Brave', available, readyToOrder: true, buttonDisabled: available !== true, ...overrides }
+});
+const isVariation = url => new URL(url).pathname.endsWith('/Product-Variation');
+const isGrid = url => new URL(url).pathname.endsWith('/Search-UpdateGrid');
+const pidOf = url => new URL(url).searchParams.get('pid');
 test('source validation and canonical duplicates', () => {
   assert.equal(sourcesFor(['https://shop.test/collections/cards/products.json?x=1#x'])[0].url, 'https://shop.test/collections/cards');
   assert.equal(sourcesFor(['https://shop.test/products/card.json'])[0].url, 'https://shop.test/products/card');
   assert.equal(sourcesFor(['https://continente.pt/produto/card-8883406.html'])[0].url, 'https://www.continente.pt/produto/card-8883406.html');
   for (const sources of [[], ['http://shop.test/products/card'], ['https://user:pass@shop.test/products/card'], ['https://shop.test/search'], ['https://www.continente.pt/collections/pokemon'], ['https://shop.test/products/card', 'https://shop.test/products/card.json?x=2']]) assert.throws(() => sourcesFor(sources));
 });
-test('Continente target JSON-LD, exact stock, conflicting offers, and scoped sold-out button', () => {
-  assert.equal(continenteProduct(htmlFor({ '@graph': [ldProduct('OutOfStock', 'other'), ldProduct()] }), continentSource)[0].available, true);
-  for (const availability of ['OutOfStock', 'SoldOut', 'Discontinued']) assert.equal(continenteProduct(htmlFor([ldProduct(availability)]), continentSource)[0].available, false);
-  for (const data of [ldProduct('PreOrder'), ldProduct('InStock', 'other'), [ldProduct(), ldProduct()], { ...ldProduct(), offers: [{ availability: 'https://schema.org/InStock' }, { availability: 'https://schema.org/OutOfStock' }] }, { ...ldProduct(), name: '' }, { ...ldProduct(), offers: {} }]) assert.throws(() => continenteProduct(htmlFor(data), continentSource));
-  const button = (sku, stock) => `<button class="add-to-cart" data-container="pdp" data-pid="${sku}" data-outofstock="${stock}">Carrinho</button>`;
-  assert.equal(continenteProduct(htmlFor(ldProduct()) + button('8883406', 'true'), continentSource)[0].available, false);
-  assert.equal(continenteProduct(htmlFor(ldProduct()) + button('other', 'true'), continentSource)[0].available, true);
-  assert.throws(() => continenteProduct(htmlFor(ldProduct()) + button('8883406', 'unknown'), continentSource));
-  assert.throws(() => continenteProduct('<script type="application/ld+json">broken</script>', continentSource));
+test('Continente product variation JSON: exact product, strict stock fields, fail closed', () => {
+  assert.equal(continenteVariationUrl(continentURL), 'https://www.continente.pt/on/demandware.store/Sites-continente-Site/default/Product-Variation?pid=8883406');
+  assert.deepEqual(continenteVariation(variation(), continentSource), [{ id: 'https://www.continente.pt:8883406', title: 'Pokémon Mega Brave', available: true, url: continentURL }]);
+  assert.equal(continenteVariation(variation('8883406', false), continentSource)[0].available, false);
+  // As on the product page: not ready to order, or a disabled add-to-cart button, is sold out.
+  assert.equal(continenteVariation(variation('8883406', true, { readyToOrder: false }), continentSource)[0].available, false);
+  assert.equal(continenteVariation(variation('8883406', true, { buttonDisabled: true }), continentSource)[0].available, false);
+  for (const data of [undefined, {}, { product: null }, variation('other'), variation('8883406', 'true'), variation('8883406', true, { readyToOrder: undefined }),
+    variation('8883406', true, { buttonDisabled: 'false' }), variation('8883406', true, { productName: ' ' }), variation('8883406', true, { productName: undefined })]) {
+    assert.throws(() => continenteVariation(data, continentSource), /Invalid product feed/);
+  }
 });
 test('multi-source baselines, isolated denial and restock, defaults and unknown stock preserve history', async () => {
   const x = setup();
   try {
-    let available = false, denied = false, malformed = false, posts = [];
+    let available = false, denied = false, malformed = false, posts = [], continenteUrls = [];
     const cfg = { ...config, alertOnSoldOutListings: undefined, sources: ['https://shop.test/collections/cards', continentURL] };
     delete cfg.alertOnSoldOutListings;
     const fakeFetch = async (url, options) => {
       if (String(url).startsWith('https://discord.com')) { posts.push(JSON.parse(options.body)); return Response.json({}); }
       if (String(url).startsWith('https://shop.test')) return denied ? new Response('', { status: 403 }) : Response.json({ products: [product(1, false)] });
-      return new Response(htmlFor(ldProduct(malformed ? 'PreOrder' : available ? 'InStock' : 'OutOfStock')));
+      continenteUrls.push(String(url));
+      // Continente answers some failures with an HTML page and HTTP 200.
+      return malformed ? new Response('<html>Erro</html>') : Response.json(variation('8883406', available));
     };
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
     x.due(); denied = true; malformed = true;
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).status, 'error');
+    assert.equal(x.state().sources[continentURL].lastError, 'Invalid product feed');
     assert.equal(x.state().sources[continentURL].known['https://www.continente.pt:8883406'].available, false);
     x.due(); malformed = false; available = true;
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 1);
     assert.equal(posts[0].embeds[0].url, continentURL);
+    assert.equal(posts[0].embeds[0].title, 'RESTOCK: Pokémon Mega Brave');
     x.due(); assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
+    // A product source reads only the product's variation JSON, never the ~2 MB product page.
+    assert.ok(continenteUrls.length >= 4 && continenteUrls.every(url => url === continenteVariationUrl(continentURL)));
   } finally { x.sql.close(); }
 });
 test('legacy history migration and dynamic added source are silent', async () => {
@@ -184,7 +200,7 @@ test('legacy history migration and dynamic added source are silent', async () =>
     let posts = 0;
     const fakeFetch = async url => {
       if (String(url).startsWith('https://discord.com')) { posts++; return Response.json({}); }
-      if (String(url).startsWith('https://www.continente')) return new Response(htmlFor(ldProduct()));
+      if (String(url).startsWith('https://www.continente')) return Response.json(variation());
       return Response.json({ products: [product(1, true)] });
     };
     assert.equal((await runCheck(x.env, config, fakeFetch)).sent, 1);
@@ -214,19 +230,10 @@ test('Shopify unknown availability and malformed feeds never become sold-out his
 
 const searchURL = 'https://www.continente.pt/pesquisa/?utm_source=x&srule=Continente&q=%20pokemon%20tcg%20&pmin=0.01&start=0&sz=35&fbclid=1#frag';
 const searchCanonical = 'https://www.continente.pt/pesquisa/?pmin=0.01&q=pokemon+tcg&srule=Continente&start=0&sz=35';
-const ragingURL = 'https://www.continente.pt/produto/pokemon---cartas-tcg-raging-surf-pack---versao-japonesa-8883689.html';
-const ragingSource = { url: ragingURL, origin: 'https://www.continente.pt', type: 'continente' };
-const detail = (pid, flag, extraClass = '') => `<div class="row no-gutters product-detail col-product-detail product-wrapper${flag === 'true' ? ' product-out-of-stock' : ''}${extraClass}" ${flag == null ? '' : `data-is-product-out-of-stock="${flag}" `}data-pid="${pid}">`;
-const pdpButton = (pid, stock) => `<button class="add-to-cart" data-container="pdp" data-pid="${pid}" data-outofstock="${stock}">Carrinho</button>`;
 // Live tile shape: the inner product-tile card carries pid-<sku> and, when sold out, ct-product-tile-out-of-stock.
 const tile = (sku, slug = `item-${sku}`, available = true) => `<div class="product" data-pid="${sku}"><div class="product-tile col-product-tile pid-${sku} ${available ? '' : 'ct-product-tile-out-of-stock'} ct-product-tile"><a href="https://www.continente.pt/produto/${slug}-${sku}.html">x</a><a href="/produto/${slug}-${sku}.html?showNote=true">note</a></div></div>`;
 const footer = (total, size, page) => `<div class="col-12 grid-footer" data-page-size="${size}" data-page-number="${page}" data-total-count="${total}"></div>`;
 const searchHtml = (tiles, total = tiles.length, size = 35, page = 0) => `<html>${tiles.map(([sku, slug, available]) => tile(sku, slug, available)).join('')}${footer(total, size, page)}</html>`;
-const pdpHtml = (availability, sku, options = {}) => {
-  const data = ldProduct(availability, sku);
-  data.name = options.name || data.name;
-  return htmlFor(data) + (options.detail || '') + (options.button || '');
-};
 
 test('Continente search URL canonicalization and validation', () => {
   const source = sourcesFor([searchURL])[0];
@@ -240,24 +247,9 @@ test('Continente search URL canonicalization and validation', () => {
   assert.throws(() => sourcesFor(['https://www.continente.pt/pesquisa?q=cards&start=-1']));
   assert.throws(() => sourcesFor(['https://www.continente.pt/pesquisa?q=cards&sz=0']));
   assert.throws(() => sourcesFor(['https://www.continente.pt/pesquisa?q=cards&sz=1.5']));
-});
-
-test('product-detail wrapper is ignored: Continente renders it sold out on every page', () => {
-  // Live pages render data-is-product-out-of-stock="true" plus product-out-of-stock for in-stock products too;
-  // JSON-LD InStock with an enabled PDP button is the real in-stock shape.
-  const liveInStock = htmlFor(ldProduct('InStock', '8883689'))
-    + detail('9999999', 'false')
-    + detail('8883689', 'true')
-    + pdpButton('8883689', 'false');
-  assert.equal(continenteProduct(liveInStock, ragingSource)[0].available, true);
-  assert.equal(continenteProduct(htmlFor(ldProduct('InStock', '8883689')) + detail('8883689', 'true'), ragingSource)[0].available, true);
-  assert.equal(continenteProduct(htmlFor(ldProduct('InStock', '8883689')) + detail('8883689', null, ' product-out-of-stock') + pdpButton('8883689', 'false'), ragingSource)[0].available, true);
-  assert.equal(continenteProduct(htmlFor(ldProduct('InStock', '8883689')) + detail('8883689', 'maybe'), ragingSource)[0].available, true);
-  // Live sold-out shape: JSON-LD OutOfStock and no PDP add-to-cart button at all.
-  assert.equal(continenteProduct(htmlFor(ldProduct('OutOfStock', '8883689')) + detail('8883689', 'true'), ragingSource)[0].available, false);
-  assert.equal(continenteProduct(htmlFor(ldProduct('OutOfStock', '8883689')) + detail('8883689', 'false'), ragingSource)[0].available, false);
-  // The PDP button still overrides an in-stock structured value.
-  assert.equal(continenteProduct(htmlFor(ldProduct('InStock', '8883689')) + detail('8883689', 'false') + pdpButton('8883689', 'true'), ragingSource)[0].available, false);
+  // The Worker reads the search page's own grid endpoint with the same filters.
+  assert.equal(continenteGridUrl(searchCanonical, 35), 'https://www.continente.pt/on/demandware.store/Sites-continente-Site/default/Search-UpdateGrid?pmin=0.01&q=pokemon+tcg&srule=Continente&start=35&sz=35');
+  assert.equal(continenteGridUrl('https://www.continente.pt/pesquisa/?q=cards', 0), 'https://www.continente.pt/on/demandware.store/Sites-continente-Site/default/Search-UpdateGrid?q=cards&start=0');
 });
 
 test('Continente search discovery, empty footer, malformed pages and limits', () => {
@@ -289,26 +281,23 @@ test('Continente search discovery, empty footer, malformed pages and limits', ()
   assert.throws(() => continenteSearchPage(`<html><div class="product" data-pid="1"><a href="https://www.continente.pt/categoria/x">x</a></div>${footer(1, 35, 0)}</html>`, origin));
 });
 
-test('Continente search uses tile stock; product pages only confirm would-be alerts', async () => {
+test('Continente search uses tile stock; product data only confirms would-be alerts', async () => {
   const x = setup();
   try {
     const cfg = { ...config, sources: [searchCanonical] };
     const id = 'https://www.continente.pt:8883689';
-    let tileAvailable = false, pdpAvailability = 'InStock', posts = [], pdpFetches = 0, searchHeaders = [], searchUrls = [];
+    let tileAvailable = false, pdpAvailability = 'InStock', posts = [], pdpFetches = 0, searchHeaders = [], searchUrls = [], productUrls = [];
     const fakeFetch = async (url, options = {}) => {
       if (String(url).startsWith('https://discord.com')) { posts.push(JSON.parse(options.body)); return Response.json({}); }
-      if (String(url).includes('/pesquisa')) {
+      if (isGrid(url)) {
         searchUrls.push(String(url));
         searchHeaders.push(options.headers || {});
-        assert.equal(new URL(url).pathname, '/pesquisa/');
         return new Response(searchHtml([['8883689', 'raging', tileAvailable]], 1, 35, 0), { headers: { ETag: '"search-v1"' } });
       }
       pdpFetches++;
-      return new Response(pdpHtml(pdpAvailability, '8883689', {
-        name: 'Pokémon Raging Surf',
-        detail: detail('8883689', 'true'),
-        button: pdpAvailability === 'InStock' ? pdpButton('8883689', 'false') : ''
-      }));
+      productUrls.push(String(url));
+      if (pdpAvailability === 'PreOrder') return Response.json(variation('8883689', 'maybe'));
+      return Response.json(variation('8883689', pdpAvailability === 'InStock', { productName: 'Pokémon Raging Surf' }));
     };
     const known = () => x.state().sources[searchCanonical].known[id];
     // Baseline: one listing request, no product pages, silent.
@@ -350,7 +339,8 @@ test('Continente search uses tile stock; product pages only confirm would-be ale
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 1);
     assert.equal(posts.length, 2);
     assert.equal(searchHeaders.every(h => !('If-None-Match' in h)), true);
-    assert.ok(searchUrls.every(u => new URL(u).pathname === '/pesquisa/'));
+    assert.ok(searchUrls.length && searchUrls.every(u => u === continenteGridUrl(searchCanonical, 0)));
+    assert.ok(productUrls.length && productUrls.every(u => u === continenteVariationUrl('https://www.continente.pt/produto/raging-8883689.html')));
   } finally { x.sql.close(); }
 });
 
@@ -368,10 +358,10 @@ test('Continente search confirms at most 3 product pages per run, new products f
     let pdps = [], posts = [];
     const fakeFetch = async (url, options = {}) => {
       if (String(url).startsWith('https://discord.com')) { posts.push(JSON.parse(options.body).embeds[0].title); return Response.json({}); }
-      if (String(url).includes('/pesquisa')) return new Response(searchHtml(listing, listing.length, 35, 0));
-      const sku = String(url).match(/-(\d+)\.html$/)[1];
+      if (isGrid(url)) return new Response(searchHtml(listing, listing.length, 35, 0));
+      const sku = pidOf(url);
       pdps.push(sku);
-      return new Response(pdpHtml(stuck.has(sku) ? 'OutOfStock' : 'InStock', sku, { name: `Item ${sku}` }));
+      return Response.json(variation(sku, !stuck.has(sku), { productName: `Item ${sku}` }));
     };
     const known = sku => x.state().sources[searchCanonical].known[`https://www.continente.pt:${sku}`];
     await runCheck(x.env, cfg, fakeFetch);
@@ -422,15 +412,13 @@ test('Continente search pagination, completeness and hard limits fail closed', a
     };
     const fakeFetch = async (url, options = {}) => {
       if (String(url).startsWith('https://discord.com')) return Response.json({});
-      if (String(url).includes('/pesquisa')) {
-        assert.equal(new URL(url).pathname, '/pesquisa/');
+      if (isGrid(url)) {
         const start = new URL(url).searchParams.get('start') || '0';
         assert.equal(new URL(url).searchParams.get('q'), 'pokemon');
         assert.equal(new URL(url).searchParams.get('sz'), '2');
         return new Response(pages[start]);
       }
-      const sku = String(url).match(/-(\d+)\.html$/)[1];
-      return new Response(pdpHtml('OutOfStock', sku, { name: `Item ${sku}`, detail: detail(sku, 'true') }));
+      return Response.json(variation(pidOf(url), false, { productName: `Item ${pidOf(url)}` }));
     };
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
     assert.equal(Object.keys(x.state().sources[searchPaginated].known).length, 4);

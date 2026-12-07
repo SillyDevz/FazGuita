@@ -6,7 +6,11 @@ import {
 } from './monitor-settings.js';
 
 const defaultSource = 'https://geekhaven.pt/collections/pokemon';
-// Workers Free allows 10 ms CPU and 50 subrequests per cron run; Continente pages are ~2 MB of HTML each.
+// Workers Free allows 10 ms CPU and 50 subrequests per cron run. Continente's storefront pages are ~2 MB of HTML;
+// decoding and parsing one takes about that whole budget, and a run cut off by the CPU limit saves and sends nothing.
+// So the Worker reads the two lighter responses those pages load themselves (Continente runs Salesforce Commerce
+// Cloud): the search grid, with the same tiles and footer in ~600 KB, and a product's variation JSON, ~40 KB.
+const CONTINENTE_CONTROLLERS = 'https://www.continente.pt/on/demandware.store/Sites-continente-Site/default';
 const MAX_SEARCH_PAGES = 5;
 const MAX_SEARCH_PRODUCTS = 200;
 const MAX_SEARCH_CONFIRMATIONS = 3;
@@ -74,40 +78,37 @@ export function shopifyProducts(products, source) {
   return products.map(p => ({ id: `${source.origin}:${p.id}`, title: p.title, available: p.variants.some(v => v.available), url: `${source.origin}/products/${encodeURIComponent(p.handle)}` }));
 }
 
-export function continenteProduct(html, source) {
-  const sku = source.url.match(/-(\d+)\.html$/)[1];
-  const products = [];
-  const visit = node => {
-    if (Array.isArray(node)) { node.forEach(visit); return; }
-    if (!node || typeof node !== 'object') return;
-    if ([node['@type']].flat().includes('Product')) products.push(node);
-    if (node['@graph']) visit(node['@graph']);
-  };
-  for (const script of html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script\s*>/gi)) {
-    try { visit(JSON.parse(script[1])); } catch { throw new Error('Invalid product feed'); }
-  }
-  const matches = products.filter(p => String(p.sku) === sku);
-  if (matches.length !== 1 || typeof matches[0].name !== 'string' || !matches[0].name.trim()) throw new Error('Invalid product feed');
-  const offers = [matches[0].offers].flat();
-  const statuses = offers.map(o => {
-    if (typeof o?.availability !== 'string') return null;
-    if (/^https?:\/\/schema\.org\/InStock$/.test(o.availability)) return true;
-    if (/^https?:\/\/schema\.org\/(OutOfStock|SoldOut|Discontinued)$/.test(o.availability)) return false;
-    return null;
-  });
-  if (!statuses.length || statuses.includes(null) || new Set(statuses).size !== 1) throw new Error('Invalid product feed');
-  let available = statuses[0];
-  // The product-detail wrapper's data-is-product-out-of-stock attribute and product-out-of-stock class are
-  // server-rendered as sold out on every product page, in stock or not; the page script rewrites them on load
-  // from the add-to-cart button. They carry no stock signal, so only JSON-LD and the PDP button are consulted.
-  for (const match of html.matchAll(/<button\b([^>]*)>/gi)) {
-    if (!/data-container/i.test(match[1])) continue;
-    const attrs = tagAttrs(match[1]);
-    if (attrs['data-container'] !== 'pdp' || attrs['data-pid'] !== sku) continue;
-    if (attrs['data-outofstock'] !== undefined && !['true', 'false'].includes(attrs['data-outofstock'])) throw new Error('Invalid product feed');
-    if (attrs['data-outofstock'] === 'true' || /(?:^|\s)disabled(?:\s|=|$)/i.test(match[1])) available = false;
-  }
-  return [{ id: `${source.origin}:${sku}`, title: matches[0].name, available, url: source.url }];
+const continenteSku = productUrl => productUrl.match(/-(\d+)\.html$/)[1];
+
+// The search page's own grid endpoint, with the source's filters and the requested offset.
+export function continenteGridUrl(sourceUrl, start) {
+  const url = new URL(`${CONTINENTE_CONTROLLERS}/Search-UpdateGrid`);
+  for (const [key, value] of new URL(sourceUrl).searchParams) url.searchParams.set(key, value);
+  url.searchParams.set('start', String(start));
+  return url.href;
+}
+
+export function continenteVariationUrl(productUrl) {
+  return `${CONTINENTE_CONTROLLERS}/Product-Variation?pid=${continenteSku(productUrl)}`;
+}
+
+// Product-Variation is the JSON a product page loads for its add-to-cart state. In stock means available, ready to
+// order and an enabled add-to-cart button, as on the page. A missing or mistyped field, or another product, fails closed.
+export function continenteVariation(data, source) {
+  const sku = continenteSku(source.url);
+  const product = data?.product;
+  if (!product || typeof product !== 'object' || String(product.id) !== sku) throw new Error('Invalid product feed');
+  if (typeof product.productName !== 'string' || !product.productName.trim()) throw new Error('Invalid product feed');
+  if (typeof product.available !== 'boolean' || typeof product.readyToOrder !== 'boolean' || typeof product.buttonDisabled !== 'boolean') throw new Error('Invalid product feed');
+  const available = product.available && product.readyToOrder && !product.buttonDisabled;
+  return [{ id: `${source.origin}:${sku}`, title: product.productName.trim(), available, url: source.url }];
+}
+
+async function readContinenteProduct(source, fetcher) {
+  const response = await storeFetch(fetcher, continenteVariationUrl(source.url), { Accept: 'application/json', 'User-Agent': 'GeekHavenPersonalMonitor/1.0' });
+  let data;
+  try { data = await response.json(); } catch { throw new Error('Invalid product feed'); }
+  return continenteVariation(data, source);
 }
 
 export function continenteSearchPage(html, origin) {
@@ -204,9 +205,7 @@ async function readContinenteSearch(source, fetcher, history = {}) {
   let totalCount = null;
   let pageSize = null;
   for (let page = 1; page <= MAX_SEARCH_PAGES; page++) {
-    const pageUrl = new URL(base.href);
-    pageUrl.searchParams.set('start', String(start));
-    const html = await (await storeFetch(fetcher, pageUrl.href, headers)).text();
+    const html = await (await storeFetch(fetcher, continenteGridUrl(source.url, start), headers)).text();
     const result = continenteSearchPage(html, source.origin);
     if (start !== result.pageNumber * result.pageSize) throw new Error('Invalid product feed');
     if (totalCount === null) {
@@ -226,10 +225,10 @@ async function readContinenteSearch(source, fetcher, history = {}) {
     start = nextStart;
   }
   if (items.length !== totalCount - initialStart) throw new Error('Invalid product feed');
-  // Routine checks trust the listing's per-tile stock. Product pages are fetched only to confirm a would-be
+  // Routine checks trust the listing's per-tile stock. Product data is fetched only to confirm a would-be
   // alert (a new product, or a tile turning available for a product last seen sold out), oldest check first,
   // at most MAX_SEARCH_CONFIRMATIONS per run. Unconfirmed new products stay unrecorded and unconfirmed restocks
-  // keep their previous state, so both are retried next run. Baselines and /links testar need no product pages.
+  // keep their previous state, so both are retried next run. Baselines and /links testar need no product data.
   const known = history.initialized ? history.known || {} : null;
   const products = [];
   const candidates = [];
@@ -246,8 +245,7 @@ async function readContinenteSearch(source, fetcher, history = {}) {
       if (prior) products.push({ id, title: '', available: prior.available, url: item.url, checked: prior.checked });
       continue;
     }
-    const pdp = { url: item.url, origin: source.origin, type: 'continente' };
-    const [confirmed] = continenteProduct(await (await storeFetch(fetcher, item.url, headers)).text(), pdp);
+    const [confirmed] = await readContinenteProduct({ url: item.url, origin: source.origin, type: 'continente' }, fetcher);
     products.push({ ...confirmed, checked: Date.now() });
   }
   return { products, etag: null, count: items.length };
@@ -255,11 +253,13 @@ async function readContinenteSearch(source, fetcher, history = {}) {
 
 async function readSource(source, state, fetcher) {
   if (source.type === 'continente-search') return readContinenteSearch(source, fetcher, state);
+  // Product-Variation is served no-store without an ETag, so a Continente product is always read in full.
+  if (source.type === 'continente') return { products: await readContinenteProduct(source, fetcher), etag: null };
   let products = [], etag = null;
   for (let page = 1; page <= 10; page++) {
-    const headers = { Accept: source.type === 'continente' ? 'text/html' : 'application/json', 'User-Agent': 'GeekHavenPersonalMonitor/1.0' };
+    const headers = { Accept: 'application/json', 'User-Agent': 'GeekHavenPersonalMonitor/1.0' };
     if (page === 1 && state.etag) headers['If-None-Match'] = state.etag;
-    const url = source.type === 'collection' ? `${source.url}/products.json?limit=250&page=${page}` : source.type === 'product' ? `${source.url}.json` : source.url;
+    const url = source.type === 'collection' ? `${source.url}/products.json?limit=250&page=${page}` : `${source.url}.json`;
     const response = await fetcher(url, { headers, signal: AbortSignal.timeout(10000), redirect: 'manual' });
     if (response.status === 304 && page === 1 && state.initialized) return null;
     if (!response.ok) {
@@ -268,7 +268,6 @@ async function readSource(source, state, fetcher) {
       error.blocked = [401,403].includes(response.status);
       throw error;
     }
-    if (source.type === 'continente') return { products: continenteProduct(await response.text(), source), etag: response.headers.get('ETag') };
     const body = await response.json();
     const batch = shopifyProducts(source.type === 'product' ? [body.product] : body.products, source);
     products.push(...batch);
