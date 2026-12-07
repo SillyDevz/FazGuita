@@ -61,7 +61,19 @@ test('throttling and denial preserve history; pause and auth prevent work', asyn
     assert.equal(result.status, 'error'); assert.deepEqual(x.state().sources['https://geekhaven.pt/collections/pokemon'].known, known);
     assert.ok(x.state().sources['https://geekhaven.pt/collections/pokemon'].nextCheck > Date.now() + 1790000);
     x.due(); assert.equal((await runCheck(x.env, config, async () => new Response('', { status: 403 }))).status, 'blocked');
-    x.due(); assert.equal((await runCheck(x.env, config, () => { throw Error('should not fetch'); })).status, 'blocked');
+    const geek = () => x.state().sources['https://geekhaven.pt/collections/pokemon'];
+    assert.equal(geek().blocked, true);
+    assert.ok(geek().nextCheck >= Date.now() + 3590000, 'a denied source waits at least an hour');
+    assert.deepEqual(geek().known, known);
+    // Only the global check timer elapses: the denied source is not fetched before its own backoff.
+    const s = x.state(); s.nextCheck = 0; x.sql.prepare('UPDATE monitor SET state = ?').run(JSON.stringify(s));
+    assert.equal((await runCheck(x.env, config, () => { throw Error('should not fetch'); })).status, 'blocked');
+    // After the backoff it is retried, and a successful fetch clears the block without inventing alerts.
+    x.due(); const recovered = await runCheck(x.env, config, baseline);
+    assert.equal(recovered.status, 'ok'); assert.equal(recovered.sent, 0);
+    assert.equal(geek().blocked, false); assert.equal(geek().lastError, null);
+    x.due(); assert.equal((await runCheck(x.env, config, async () => new Response('', { status: 401 }))).status, 'blocked');
+    assert.ok(geek().nextCheck >= Date.now() + 3590000);
     assert.equal((await runCheck(x.env, { ...config, enabled: false })).status, 'paused');
     assert.equal((await worker.fetch(new Request('https://example.test/check', { method: 'POST' }), x.env)).status, 401);
   } finally { x.sql.close(); }
@@ -206,9 +218,10 @@ const ragingURL = 'https://www.continente.pt/produto/pokemon---cartas-tcg-raging
 const ragingSource = { url: ragingURL, origin: 'https://www.continente.pt', type: 'continente' };
 const detail = (pid, flag, extraClass = '') => `<div class="row no-gutters product-detail col-product-detail product-wrapper${flag === 'true' ? ' product-out-of-stock' : ''}${extraClass}" ${flag == null ? '' : `data-is-product-out-of-stock="${flag}" `}data-pid="${pid}">`;
 const pdpButton = (pid, stock) => `<button class="add-to-cart" data-container="pdp" data-pid="${pid}" data-outofstock="${stock}">Carrinho</button>`;
-const tile = (sku, slug = `item-${sku}`) => `<div class="product" data-pid="${sku}"><div class="product-tile"><a href="https://www.continente.pt/produto/${slug}-${sku}.html">x</a><a href="/produto/${slug}-${sku}.html?showNote=true">note</a></div></div>`;
+// Live tile shape: the inner product-tile card carries pid-<sku> and, when sold out, ct-product-tile-out-of-stock.
+const tile = (sku, slug = `item-${sku}`, available = true) => `<div class="product" data-pid="${sku}"><div class="product-tile col-product-tile pid-${sku} ${available ? '' : 'ct-product-tile-out-of-stock'} ct-product-tile"><a href="https://www.continente.pt/produto/${slug}-${sku}.html">x</a><a href="/produto/${slug}-${sku}.html?showNote=true">note</a></div></div>`;
 const footer = (total, size, page) => `<div class="col-12 grid-footer" data-page-size="${size}" data-page-number="${page}" data-total-count="${total}"></div>`;
-const searchHtml = (tiles, total = tiles.length, size = 35, page = 0) => `<html>${tiles.map(([sku, slug]) => tile(sku, slug)).join('')}${footer(total, size, page)}</html>`;
+const searchHtml = (tiles, total = tiles.length, size = 35, page = 0) => `<html>${tiles.map(([sku, slug, available]) => tile(sku, slug, available)).join('')}${footer(total, size, page)}</html>`;
 const pdpHtml = (availability, sku, options = {}) => {
   const data = ldProduct(availability, sku);
   data.name = options.name || data.name;
@@ -257,52 +270,139 @@ test('Continente search discovery, empty footer, malformed pages and limits', ()
   assert.equal(page.totalCount, 14);
   assert.equal(page.pageSize, 35);
   assert.equal(page.pageNumber, 0);
-  assert.deepEqual(continenteSearchPage(`<html>${footer(0, 35, 0)}</html>`, origin), { links: [], totalCount: 0, pageSize: 35, pageNumber: 0 });
+  assert.deepEqual(page.items.map(item => item.available), [true, true]);
+  assert.deepEqual(continenteSearchPage(searchHtml([['1', 'a', true], ['2', 'b', false]]), origin).items, [
+    { url: 'https://www.continente.pt/produto/a-1.html', sku: '1', available: true },
+    { url: 'https://www.continente.pt/produto/b-2.html', sku: '2', available: false }
+  ]);
+  // A tile whose stock card is missing, belongs to another product, or contradicts itself fails closed.
+  for (const cards of [
+    '<div class="product-tile">',
+    '<div class="product-tile pid-2">',
+    '<div class="product-tile pid-1"></div><div class="product-tile pid-1 ct-product-tile-out-of-stock">'
+  ]) {
+    assert.throws(() => continenteSearchPage(`<html><div class="product" data-pid="1">${cards}<a href="/produto/a-1.html">x</a></div></div>${footer(1, 35, 0)}</html>`, origin), /Invalid product feed/);
+  }
+  assert.deepEqual(continenteSearchPage(`<html>${footer(0, 35, 0)}</html>`, origin), { links: [], items: [], totalCount: 0, pageSize: 35, pageNumber: 0 });
   assert.throws(() => continenteSearchPage('<html><div class="product" data-pid="1"></div></html>', origin));
   assert.throws(() => continenteSearchPage(`<html>${footer('x', 35, 0)}</html>`, origin));
   assert.throws(() => continenteSearchPage(`<html><div class="product" data-pid="1"><a href="https://www.continente.pt/categoria/x">x</a></div>${footer(1, 35, 0)}</html>`, origin));
 });
 
-test('Continente search baseline sold-out, restock, listing etag ignored, failed PDP preserves history', async () => {
+test('Continente search uses tile stock; product pages only confirm would-be alerts', async () => {
   const x = setup();
   try {
     const cfg = { ...config, sources: [searchCanonical] };
-    let available = false, failPdp = false, posts = [], pdpFetches = 0, searchHeaders = [], searchUrls = [];
-    const listing = searchHtml([['8883689', 'raging']], 1, 35, 0);
+    const id = 'https://www.continente.pt:8883689';
+    let tileAvailable = false, pdpAvailability = 'InStock', posts = [], pdpFetches = 0, searchHeaders = [], searchUrls = [];
     const fakeFetch = async (url, options = {}) => {
       if (String(url).startsWith('https://discord.com')) { posts.push(JSON.parse(options.body)); return Response.json({}); }
       if (String(url).includes('/pesquisa')) {
         searchUrls.push(String(url));
         searchHeaders.push(options.headers || {});
         assert.equal(new URL(url).pathname, '/pesquisa/');
-        return new Response(listing, { headers: { ETag: '"search-v1"' } });
+        return new Response(searchHtml([['8883689', 'raging', tileAvailable]], 1, 35, 0), { headers: { ETag: '"search-v1"' } });
       }
       pdpFetches++;
-      if (failPdp) return new Response(htmlFor(ldProduct('PreOrder', '8883689')));
-      return new Response(pdpHtml(available ? 'InStock' : 'OutOfStock', '8883689', {
+      return new Response(pdpHtml(pdpAvailability, '8883689', {
         name: 'Pokémon Raging Surf',
-        detail: detail('8883689', available ? 'false' : 'true'),
-        button: pdpButton('8883689', 'false')
+        detail: detail('8883689', 'true'),
+        button: pdpAvailability === 'InStock' ? pdpButton('8883689', 'false') : ''
       }));
     };
+    const known = () => x.state().sources[searchCanonical].known[id];
+    // Baseline: one listing request, no product pages, silent.
     assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
-    assert.equal(x.state().sources[searchCanonical].known['https://www.continente.pt:8883689'].available, false);
+    assert.equal(known().available, false);
+    assert.equal(pdpFetches, 0);
     assert.equal(x.state().sources[searchCanonical].etag, null);
+    assert.equal(x.state().sources[searchCanonical].productCount, 1);
+    // Tile turns available: the product page confirms it and the alert carries the product page's name.
+    x.due(); tileAvailable = true;
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 1);
+    assert.equal(pdpFetches, 1);
+    assert.equal(posts[0].embeds[0].title, 'RESTOCK: Pokémon Raging Surf');
+    assert.equal(posts[0].embeds[0].url, 'https://www.continente.pt/produto/raging-8883689.html');
+    assert.equal(known().available, true);
+    assert.ok(known().checked > 0);
+    // Still available: no product page, no repeat alert.
+    x.due(); assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
+    assert.equal(pdpFetches, 1);
+    // Sold out on the listing: recorded without a product page.
+    x.due(); tileAvailable = false;
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
+    assert.equal(pdpFetches, 1);
+    assert.equal(known().available, false);
+    // Listing says available but the product page disagrees: no alert, still sold out, retried next run.
+    x.due(); tileAvailable = true; pdpAvailability = 'OutOfStock';
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
+    assert.equal(pdpFetches, 2);
+    assert.equal(known().available, false);
+    // A broken product page fails closed: error, history and outbox untouched.
+    const before = x.state().sources[searchCanonical].known;
+    x.due(); pdpAvailability = 'PreOrder';
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).status, 'error');
+    assert.equal(x.state().sources[searchCanonical].lastError, 'Invalid product feed');
+    assert.deepEqual(x.state().sources[searchCanonical].known, before);
+    assert.equal(x.state().pending.length, 0);
+    // Product page recovers: the restock is reported once.
+    x.due(); pdpAvailability = 'InStock';
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 1);
+    assert.equal(posts.length, 2);
     assert.equal(searchHeaders.every(h => !('If-None-Match' in h)), true);
     assert.ok(searchUrls.every(u => new URL(u).pathname === '/pesquisa/'));
-    const baselinePdps = pdpFetches;
-    x.due(); available = true;
-    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 1);
-    assert.equal(posts[0].embeds[0].url, 'https://www.continente.pt/produto/raging-8883689.html');
-    assert.ok(pdpFetches > baselinePdps);
-    assert.equal(searchHeaders.every(h => !('If-None-Match' in h)), true);
-    x.due(); assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
-    const known = x.state().sources[searchCanonical].known;
-    x.due(); failPdp = true;
-    assert.equal((await runCheck(x.env, cfg, fakeFetch)).status, 'error');
-    assert.deepEqual(x.state().sources[searchCanonical].known, known);
-    assert.equal(x.state().pending.length, 0);
-    assert.equal(posts.length, 1);
+  } finally { x.sql.close(); }
+});
+
+test('Continente search confirms at most 3 product pages per run, new products first, oldest restock first', async () => {
+  const x = setup();
+  try {
+    const cfg = { ...config, alertOnSoldOutListings: false, sources: [searchCanonical] };
+    let listing = [['1', 'a', false], ['2', 'b', false], ['3', 'c', false], ['4', 'd', false]];
+    const stuck = new Set();
+    let pdps = [], posts = [];
+    const fakeFetch = async (url, options = {}) => {
+      if (String(url).startsWith('https://discord.com')) { posts.push(JSON.parse(options.body).embeds[0].title); return Response.json({}); }
+      if (String(url).includes('/pesquisa')) return new Response(searchHtml(listing, listing.length, 35, 0));
+      const sku = String(url).match(/-(\d+)\.html$/)[1];
+      pdps.push(sku);
+      return new Response(pdpHtml(stuck.has(sku) ? 'OutOfStock' : 'InStock', sku, { name: `Item ${sku}` }));
+    };
+    const known = sku => x.state().sources[searchCanonical].known[`https://www.continente.pt:${sku}`];
+    await runCheck(x.env, cfg, fakeFetch);
+    assert.deepEqual(pdps, []);
+    // Four restocks and two new products at once: new products first, then restocks, three per run.
+    x.due(); pdps = [];
+    listing = [['1', 'a', true], ['2', 'b', true], ['3', 'c', true], ['4', 'd', true], ['5', 'e', true], ['6', 'f', true]];
+    let result = await runCheck(x.env, cfg, fakeFetch);
+    assert.deepEqual(pdps, ['5', '6', '1']);
+    assert.equal(result.sent, 3);
+    assert.equal(result.products, 6);
+    assert.equal(known('2').available, false, 'unconfirmed restock keeps its previous state');
+    assert.equal(known('6').available, true);
+    x.due(); pdps = [];
+    result = await runCheck(x.env, cfg, fakeFetch);
+    assert.deepEqual(pdps, ['2', '3', '4']);
+    assert.equal(result.sent, 3);
+    assert.deepEqual(posts, ['NEW PRODUCT: Item 5', 'NEW PRODUCT: Item 6', 'RESTOCK: Item 1', 'RESTOCK: Item 2', 'RESTOCK: Item 3', 'RESTOCK: Item 4']);
+    x.due(); pdps = [];
+    assert.equal((await runCheck(x.env, cfg, fakeFetch)).sent, 0);
+    assert.deepEqual(pdps, []);
+    // Four tiles that keep claiming stock the product page denies rotate instead of starving one another.
+    x.due(); listing = listing.map(([sku, slug]) => [sku, slug, false]);
+    await runCheck(x.env, cfg, fakeFetch);
+    ['1', '2', '3', '4'].forEach(sku => stuck.add(sku));
+    listing = listing.map(([sku, slug]) => [sku, slug, ['1', '2', '3', '4'].includes(sku)]);
+    x.due(); pdps = []; await runCheck(x.env, cfg, fakeFetch);
+    assert.equal(pdps.length, 3);
+    const skipped = ['1', '2', '3', '4'].find(sku => !pdps.includes(sku));
+    x.due(); pdps = []; await runCheck(x.env, cfg, fakeFetch);
+    assert.equal(pdps[0], skipped);
+    stuck.delete(skipped);
+    x.due(); pdps = []; posts = [];
+    await runCheck(x.env, cfg, fakeFetch);
+    x.due(); await runCheck(x.env, cfg, fakeFetch);
+    assert.deepEqual(posts, [`RESTOCK: Item ${skipped}`]);
   } finally { x.sql.close(); }
 });
 
@@ -341,7 +441,7 @@ test('Continente search pagination, completeness and hard limits fail closed', a
     const over = { ...config, sources: ['https://www.continente.pt/pesquisa/?q=too-many'] };
     assert.equal((await runCheck(x.env, over, async (url) => {
       if (String(url).startsWith('https://discord.com')) return Response.json({});
-      return new Response(searchHtml([['1', 'a']], 31, 35, 0));
+      return new Response(searchHtml([['1', 'a']], 201, 100, 0));
     })).status, 'error');
     assert.equal(x.state().sources[over.sources[0]].lastError, 'Search exceeds pagination limit');
     assert.deepEqual(x.state().sources[over.sources[0]].known, {});
