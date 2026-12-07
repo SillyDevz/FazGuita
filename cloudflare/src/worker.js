@@ -6,6 +6,15 @@ import {
 } from './monitor-settings.js';
 
 const defaultSource = 'https://geekhaven.pt/collections/pokemon';
+// Workers Free allows 10 ms CPU and 50 subrequests per cron run; Continente pages are ~2 MB of HTML each.
+const MAX_SEARCH_PAGES = 5;
+const MAX_SEARCH_PRODUCTS = 200;
+const MAX_SEARCH_CONFIRMATIONS = 3;
+// A denied source is retried no sooner than this, so one 401/403 cannot silence it forever.
+const BLOCKED_RETRY_SECONDS = 3600;
+
+const tagAttrs = raw => Object.fromEntries([...raw.matchAll(/([\w-]+)\s*=\s*["']([^"']*)["']/g)].map(m => [m[1].toLowerCase(), m[2]]));
+const classTokens = attrs => new Set((attrs.class || '').split(/\s+/).filter(Boolean));
 
 export function sourcesFor(values = [defaultSource]) {
   if (!Array.isArray(values) || !values.length) throw new Error('Invalid config: sources');
@@ -92,7 +101,8 @@ export function continenteProduct(html, source) {
   // server-rendered as sold out on every product page, in stock or not; the page script rewrites them on load
   // from the add-to-cart button. They carry no stock signal, so only JSON-LD and the PDP button are consulted.
   for (const match of html.matchAll(/<button\b([^>]*)>/gi)) {
-    const attrs = Object.fromEntries([...match[1].matchAll(/([\w-]+)\s*=\s*["']([^"']*)["']/g)].map(m => [m[1].toLowerCase(), m[2]]));
+    if (!/data-container/i.test(match[1])) continue;
+    const attrs = tagAttrs(match[1]);
     if (attrs['data-container'] !== 'pdp' || attrs['data-pid'] !== sku) continue;
     if (attrs['data-outofstock'] !== undefined && !['true', 'false'].includes(attrs['data-outofstock'])) throw new Error('Invalid product feed');
     if (attrs['data-outofstock'] === 'true' || /(?:^|\s)disabled(?:\s|=|$)/i.test(match[1])) available = false;
@@ -101,10 +111,19 @@ export function continenteProduct(html, source) {
 }
 
 export function continenteSearchPage(html, origin) {
-  const footer = [...html.matchAll(/<div\b([^>]*)>/gi)].map(match => {
-    const attrs = Object.fromEntries([...match[1].matchAll(/([\w-]+)\s*=\s*["']([^"']*)["']/g)].map(m => [m[1].toLowerCase(), m[2]]));
-    return { attrs, index: match.index, tokens: new Set((attrs.class || '').split(/\s+/).filter(Boolean)) };
-  }).find(entry => entry.tokens.has('grid-footer'));
+  let footer = null;
+  const tiles = [];
+  const cards = [];
+  // One pass over the page's thousands of <div> tags; only the few that can matter get their attributes parsed.
+  for (const match of html.matchAll(/<div\b([^>]*)>/gi)) {
+    if (!/grid-footer|product-tile|data-pid/i.test(match[1])) continue;
+    const attrs = tagAttrs(match[1]);
+    const tokens = classTokens(attrs);
+    if (!footer && tokens.has('grid-footer')) footer = { attrs, index: match.index };
+    if (tokens.has('product-tile')) { cards.push({ index: match.index, tokens }); continue; }
+    if (!tokens.has('product') || tokens.has('product-detail') || !/^\d+$/.test(attrs['data-pid'] || '')) continue;
+    tiles.push({ pid: attrs['data-pid'], index: match.index, end: match.index + match[0].length });
+  }
   if (!footer) throw new Error('Invalid product feed');
   const totalRaw = footer.attrs['data-total-count'];
   const sizeRaw = footer.attrs['data-page-size'];
@@ -114,18 +133,21 @@ export function continenteSearchPage(html, origin) {
   const pageSize = Number(sizeRaw);
   const pageNumber = Number(pageRaw);
   if (!Number.isInteger(totalCount) || totalCount < 0 || !(pageSize > 0) || pageSize !== Math.floor(pageSize) || !Number.isInteger(pageNumber) || pageNumber < 0) throw new Error('Invalid product feed');
-  if (totalCount === 0) return { links: [], totalCount, pageSize, pageNumber };
-  const tiles = [];
-  for (const match of html.matchAll(/<div\b([^>]*)>/gi)) {
-    const attrs = Object.fromEntries([...match[1].matchAll(/([\w-]+)\s*=\s*["']([^"']*)["']/g)].map(m => [m[1].toLowerCase(), m[2]]));
-    const tokens = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
-    if (!tokens.has('product') || tokens.has('product-tile') || tokens.has('product-detail') || !/^\d+$/.test(attrs['data-pid'] || '')) continue;
-    tiles.push({ pid: attrs['data-pid'], index: match.index, end: match.index + match[0].length });
-  }
-  const links = [];
+  if (totalCount === 0) return { links: [], items: [], totalCount, pageSize, pageNumber };
+  // Each tile's inner product-tile card (class pid-<sku>) carries ct-product-tile-out-of-stock when sold out;
+  // this matches the product page's own availability. A tile without that card fails closed.
+  const tileAvailable = (tile, end) => {
+    const states = cards
+      .filter(card => card.index >= tile.end && card.index < end && card.tokens.has(`pid-${tile.pid}`))
+      .map(card => !card.tokens.has('ct-product-tile-out-of-stock'));
+    if (!states.length || new Set(states).size !== 1) throw new Error('Invalid product feed');
+    return states[0];
+  };
+  const items = [];
   const seen = new Set();
   for (let i = 0; i < tiles.length; i++) {
-    const chunk = html.slice(tiles[i].end, i + 1 < tiles.length ? tiles[i + 1].index : footer.index);
+    const end = i + 1 < tiles.length ? tiles[i + 1].index : footer.index;
+    const chunk = html.slice(tiles[i].end, end);
     for (const href of [...chunk.matchAll(/\bhref\s*=\s*["']([^"']+)["']/gi)].map(m => m[1])) {
       let product;
       try { product = new URL(href, origin); } catch { continue; }
@@ -134,13 +156,13 @@ export function continenteSearchPage(html, origin) {
       if (!matched || matched[1] !== tiles[i].pid) continue;
       if (!seen.has(matched[1])) {
         seen.add(matched[1]);
-        links.push(`${origin}${product.pathname}`);
+        items.push({ url: `${origin}${product.pathname}`, sku: matched[1], available: tileAvailable(tiles[i], end) });
       }
       break;
     }
   }
-  if (!links.length) throw new Error('Invalid product feed');
-  return { links, totalCount, pageSize, pageNumber };
+  if (!items.length) throw new Error('Invalid product feed');
+  return { links: items.map(item => item.url), items, totalCount, pageSize, pageNumber };
 }
 
 export function changesFor(products, known, config) {
@@ -172,16 +194,16 @@ async function storeFetch(fetcher, url, headers) {
   return response;
 }
 
-async function readContinenteSearch(source, fetcher) {
+async function readContinenteSearch(source, fetcher, history = {}) {
   const headers = { Accept: 'text/html', 'User-Agent': 'GeekHavenPersonalMonitor/1.0' };
   const base = new URL(source.url);
   const seen = new Set();
-  const links = [];
+  const items = [];
   const initialStart = base.searchParams.has('start') ? Number(base.searchParams.get('start')) : 0;
   let start = initialStart;
   let totalCount = null;
   let pageSize = null;
-  for (let page = 1; page <= 5; page++) {
+  for (let page = 1; page <= MAX_SEARCH_PAGES; page++) {
     const pageUrl = new URL(base.href);
     pageUrl.searchParams.set('start', String(start));
     const html = await (await storeFetch(fetcher, pageUrl.href, headers)).text();
@@ -190,32 +212,49 @@ async function readContinenteSearch(source, fetcher) {
     if (totalCount === null) {
       totalCount = result.totalCount;
       pageSize = result.pageSize;
-      if (totalCount > 30 || Math.ceil((totalCount || 1) / pageSize) > 5) throw new Error('Search exceeds pagination limit');
+      if (totalCount > MAX_SEARCH_PRODUCTS || Math.ceil((totalCount || 1) / pageSize) > MAX_SEARCH_PAGES) throw new Error('Search exceeds pagination limit');
       if (totalCount === 0) return { products: [], etag: null };
     } else if (result.totalCount !== totalCount || result.pageSize !== pageSize) throw new Error('Invalid product feed');
-    for (const link of result.links) {
-      const sku = link.match(/-(\d+)\.html$/)[1];
-      if (seen.has(sku)) continue;
-      seen.add(sku);
-      if (seen.size > 30) throw new Error('Search exceeds pagination limit');
-      links.push(link);
+    for (const item of result.items) {
+      if (seen.has(item.sku)) continue;
+      seen.add(item.sku);
+      items.push(item);
     }
     const nextStart = start + pageSize;
     if (nextStart >= totalCount) break;
-    if (page === 5) throw new Error('Search exceeds pagination limit');
+    if (page === MAX_SEARCH_PAGES) throw new Error('Search exceeds pagination limit');
     start = nextStart;
   }
-  if (links.length !== totalCount - initialStart) throw new Error('Invalid product feed');
+  if (items.length !== totalCount - initialStart) throw new Error('Invalid product feed');
+  // Routine checks trust the listing's per-tile stock. Product pages are fetched only to confirm a would-be
+  // alert (a new product, or a tile turning available for a product last seen sold out), oldest check first,
+  // at most MAX_SEARCH_CONFIRMATIONS per run. Unconfirmed new products stay unrecorded and unconfirmed restocks
+  // keep their previous state, so both are retried next run. Baselines and /links testar need no product pages.
+  const known = history.initialized ? history.known || {} : null;
   const products = [];
-  for (const link of links) {
-    const pdp = { url: link, origin: source.origin, type: 'continente' };
-    products.push(...continenteProduct(await (await storeFetch(fetcher, link, headers)).text(), pdp));
+  const candidates = [];
+  for (const item of items) {
+    const id = `${source.origin}:${item.sku}`;
+    const prior = known?.[id];
+    if (known && (prior === undefined || (prior.available === false && item.available))) candidates.push({ item, id, prior });
+    // Listing-only entries never raise an event (no title needed): they are either baseline or unchanged.
+    else products.push({ id, title: '', available: item.available, url: item.url, checked: prior?.checked });
   }
-  return { products, etag: null };
+  candidates.sort((a, b) => Number(a.prior !== undefined) - Number(b.prior !== undefined) || (a.prior?.checked || 0) - (b.prior?.checked || 0));
+  for (const [index, { item, id, prior }] of candidates.entries()) {
+    if (index >= MAX_SEARCH_CONFIRMATIONS) {
+      if (prior) products.push({ id, title: '', available: prior.available, url: item.url, checked: prior.checked });
+      continue;
+    }
+    const pdp = { url: item.url, origin: source.origin, type: 'continente' };
+    const [confirmed] = continenteProduct(await (await storeFetch(fetcher, item.url, headers)).text(), pdp);
+    products.push({ ...confirmed, checked: Date.now() });
+  }
+  return { products, etag: null, count: items.length };
 }
 
 async function readSource(source, state, fetcher) {
-  if (source.type === 'continente-search') return readContinenteSearch(source, fetcher);
+  if (source.type === 'continente-search') return readContinenteSearch(source, fetcher, state);
   let products = [], etag = null;
   for (let page = 1; page <= 10; page++) {
     const headers = { Accept: source.type === 'continente' ? 'text/html' : 'application/json', 'User-Agent': 'GeekHavenPersonalMonitor/1.0' };
@@ -428,30 +467,34 @@ export async function runCheck(env, config = settings, fetcher = fetch) {
       if (!state.pending.length) {
         for (const source of sources) {
           const history = state.sources[source.url] ||= { known: {} };
-          if (history.blocked) { errors.push({ source: source.url, status: 'blocked', error: history.lastError }); continue; }
-          if (history.nextCheck > now) continue;
+          if (history.nextCheck > now) {
+            if (history.blocked) errors.push({ source: source.url, status: 'blocked', error: history.lastError });
+            continue;
+          }
           try {
             const result = await readSource(source, history, fetcher);
             if (result) {
               const events = history.initialized ? changesFor(result.products, history.known, config) : [];
-              for (const p of result.products) history.known[p.id] = { available: p.available };
+              for (const p of result.products) history.known[p.id] = p.checked ? { available: p.available, checked: p.checked } : { available: p.available };
               for (const event of events) {
                 const tagged = { ...event, sourceUrl: source.url };
                 if (!state.pending.some(p => p.url === event.url && p.kind === event.kind)) state.pending.push(tagged);
               }
               history.initialized = true;
               history.etag = result.etag;
-              history.productCount = result.products.length;
+              history.productCount = result.count ?? result.products.length;
             }
             history.lastCheck = Date.now();
             history.failures = 0;
             history.lastError = null;
+            history.blocked = false;
             history.nextCheck = Date.now() + successDelayMs(config);
           } catch (error) {
             history.failures = (history.failures || 0) + 1;
             history.lastError = /^(Store HTTP \d+|Invalid product feed|Collection exceeds pagination limit|Search exceeds pagination limit)$/.test(error.message) ? error.message : 'Request or processing failed';
             history.blocked = Boolean(error.blocked);
-            history.nextCheck = Date.now() + retrySeconds(error.retryAfter, history.failures) * 1000;
+            const delay = retrySeconds(error.retryAfter, history.failures);
+            history.nextCheck = Date.now() + (history.blocked ? Math.max(BLOCKED_RETRY_SECONDS, delay) : delay) * 1000;
             errors.push({ source: source.url, status: history.blocked ? 'blocked' : 'error', error: history.lastError });
           }
           await save(state); // Save each source and alerts before sending them.

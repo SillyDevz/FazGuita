@@ -121,6 +121,8 @@ That updates the **existing** Worker named in `wrangler.jsonc`, keeps the same `
 
 Dashboard users: **Workers & Pages** → existing Worker → create/upload a **version** that includes the full build (CLI `wrangler deploy` is the supported path). Under **Settings → Bindings**, confirm D1 binding **`DB`**. Under **Variables and Secrets**, confirm webhook, admin, and Discord keys. Do not replace the Worker with a newly created empty one.
 
+Continente search update: routine search checks read stock from the listing tiles (one request instead of one product page per result), and product pages are fetched only to confirm a would-be alert, at most 3 per check. The search cap rises from 30 to 200 products. A source blocked by HTTP 401/403 is now retried after at least one hour instead of staying blocked forever. No schema change; existing per-source history and baselines are reused, so products already recorded with their current stock are not re-alerted, and a search source that never completed a check starts with a silent baseline.
+
 This version also replaces unsupported `redirect: 'error'` with `redirect: 'manual'` on store, webhook and interaction PATCH requests. Redirects are still rejected, not followed; Shopify `304 Not Modified` caching remains supported. The old mode can prevent both TEST delivery and completion of the private “thinking…” response in workerd.
 
 ## 9. Interactions Endpoint, then command registration
